@@ -1,0 +1,28 @@
+# Build output
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+
+# Model weights / adapters / local data (never commit)
+*.gguf
+*.gguf.part
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.onnx
+data/
+datasets/
+local_data/
+FOLIO/
+*.env
+
+# Local scratch / runtime state
+*.log
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
