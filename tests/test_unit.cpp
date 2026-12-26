@@ -386,6 +386,101 @@ void test_server_api() {
     CHECK(roundtrip.max_tokens == 3);
 }
 
+void test_logprobs() {
+    const auto token_name = [](int32_t id) { return "tok" + std::to_string(id); };
+
+    // Log-softmax stability with large shifted logits.
+    const std::vector<float> equal_logits = {1000.0f, 1000.0f, 1000.0f};
+    const double lse = onb::log_softmax_logsumexp(equal_logits.data(), equal_logits.size());
+    CHECK_NEAR(lse, 1000.0 + std::log(3.0), 1e-9);
+    const auto equal_res = onb::compute_first_token_logprobs(
+        equal_logits.data(), 3, 2, {0, 2}, token_name);
+    CHECK(equal_res.top_logprobs.size() == 2);
+    CHECK(equal_res.top_logprobs[0].token_id == 0);
+    CHECK(equal_res.top_logprobs[1].token_id == 1); // deterministic tie-break
+    CHECK(equal_res.top_logprobs[0].token == "tok0");
+    CHECK_NEAR(equal_res.top_logprobs[0].logprob, -std::log(3.0), 1e-9);
+    CHECK_NEAR(equal_res.top_logprobs[0].probability, 1.0 / 3.0, 1e-9);
+    CHECK(equal_res.target_logprobs.size() == 2);
+    CHECK_NEAR(equal_res.target_logprobs[1].logprob, -std::log(3.0), 1e-9);
+    double top_prob_sum = 0.0;
+    for (const auto & e : equal_res.top_logprobs) top_prob_sum += e.probability;
+    CHECK(top_prob_sum <= 1.0 + 1e-9);
+
+    // Sorting descending across many vocab entries.
+    std::vector<float> logits(1000, 0.0f);
+    logits[123] = 5.0f;
+    logits[456] = 4.0f;
+    logits[789] = 3.0f;
+    const auto sorted_res = onb::compute_first_token_logprobs(
+        logits.data(), static_cast<int>(logits.size()), 3, {42}, token_name);
+    CHECK(sorted_res.argmax_token_id == 123);
+    CHECK(sorted_res.top_logprobs.size() == 3);
+    CHECK(sorted_res.top_logprobs[0].token_id == 123);
+    CHECK(sorted_res.top_logprobs[1].token_id == 456);
+    CHECK(sorted_res.top_logprobs[2].token_id == 789);
+    CHECK(sorted_res.top_logprobs[0].logprob > sorted_res.top_logprobs[1].logprob);
+    CHECK(sorted_res.top_logprobs[1].logprob > sorted_res.top_logprobs[2].logprob);
+    CHECK(sorted_res.top_logprobs[0].logprob <= 0.0);
+    CHECK(sorted_res.target_logprobs[0].token_id == 42);
+    CHECK_NEAR(sorted_res.target_logprobs[0].probability,
+               std::exp(sorted_res.target_logprobs[0].logprob), 1e-12);
+
+    // Extreme negative logits stay finite in log-softmax.
+    const std::vector<float> extreme = {0.0f, -10000.0f};
+    CHECK_NEAR(onb::log_softmax_logsumexp(extreme.data(), extreme.size()), 0.0, 1e-9);
+    const auto extreme_res = onb::compute_first_token_logprobs(
+        extreme.data(), 2, 0, {1}, token_name);
+    CHECK(std::isfinite(extreme_res.target_logprobs[0].logprob));
+    CHECK(extreme_res.target_logprobs[0].probability == 0.0);
+
+    // Invalid inputs.
+    CHECK_THROWS(onb::log_softmax_logsumexp(nullptr, 3));
+    CHECK_THROWS(onb::log_softmax_logsumexp(equal_logits.data(), 0));
+    CHECK_THROWS(onb::compute_first_token_logprobs(
+        equal_logits.data(), 3, 0, {-1}, token_name));
+    CHECK_THROWS(onb::compute_first_token_logprobs(
+        equal_logits.data(), 3, 0, {3}, token_name));
+    const std::vector<float> nan_logits = {0.0f, std::nanf("")};
+    CHECK_THROWS(onb::log_softmax_logsumexp(nan_logits.data(), nan_logits.size()));
+
+    // API request parsing for logprob fields.
+    const auto req = onb::parse_generate_request(R"({
+      "prompt": "verify",
+      "top_logprobs": 5,
+      "target_token_ids": [14004, 8996],
+      "target_tokens": ["YES", "NO"]
+    })");
+    CHECK(req.top_logprobs == 5);
+    CHECK((req.target_token_ids == std::vector<int32_t>{14004, 8996}));
+    CHECK((req.target_tokens == std::vector<std::string>{"YES", "NO"}));
+    CHECK_THROWS(onb::parse_generate_request(R"({"prompt":"x","top_logprobs":21})"));
+    CHECK_THROWS(onb::parse_generate_request(R"({"prompt":"x","top_logprobs":-1})"));
+    CHECK_THROWS(onb::parse_generate_request(R"({"prompt":"x","target_token_ids":[1,"x"]})"));
+    CHECK_THROWS(onb::parse_generate_request(R"({"prompt":"x","target_token_ids":[-1]})"));
+    CHECK_THROWS(onb::parse_generate_request(R"({"prompt":"x","target_tokens":[1]})"));
+
+    // JSON serialization / omission on errors and safety override.
+    onb::GenerateResult result;
+    result.mode = "active";
+    result.status = "ok";
+    result.has_first_token_logprobs = true;
+    result.first_token_logprobs = equal_res;
+    const nlohmann::json j = onb::result_to_json(result);
+    CHECK(j.contains("first_token_logprobs"));
+    const auto & lp = j.at("first_token_logprobs");
+    CHECK(lp.at("target_logprobs").size() == 2);
+    CHECK(lp.at("top_logprobs").size() == 2);
+    CHECK_NEAR(lp.at("top_logprobs").at(0).at("logprob").get<double>(),
+               -std::log(3.0), 1e-9);
+    CHECK(lp.at("argmax_token_id") == 0);
+
+    onb::GenerateResult override_result;
+    override_result.status = "security_override";
+    const nlohmann::json oj = onb::result_to_json(override_result);
+    CHECK(!oj.contains("first_token_logprobs"));
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -401,9 +496,10 @@ int main(int argc, char ** argv) {
         if (selected == "all" || selected == "probe_math") test_probe_math();
         if (selected == "all" || selected == "routing_gbnf") test_routing_gbnf();
         if (selected == "all" || selected == "server_api") test_server_api();
+        if (selected == "all" || selected == "logprobs") test_logprobs();
         if (selected != "all" && selected != "manifest_sha256" &&
             selected != "probe_math" && selected != "routing_gbnf" &&
-            selected != "server_api") {
+            selected != "server_api" && selected != "logprobs") {
             std::cerr << "unknown test case: " << selected << "\n";
             return 2;
         }

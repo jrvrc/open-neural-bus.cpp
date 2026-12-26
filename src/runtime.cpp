@@ -32,6 +32,12 @@ void ensure_backend_init() {
     std::call_once(once, []() { llama_backend_init(); });
 }
 
+void quiet_llama_log(ggml_log_level level, const char * text, void * /*user_data*/) {
+    if (level == GGML_LOG_LEVEL_ERROR && text) {
+        std::fputs(text, stderr);
+    }
+}
+
 bool parse_l_out_layer(const char * name, int * layer_out) {
     if (!name) return false;
     static constexpr char prefix[] = "l_out-";
@@ -262,6 +268,25 @@ void set_loras(llama_context * ctx,
     }
 }
 
+llama_token tokenize_single_token(const llama_vocab * vocab,
+                                  const std::string & text) {
+    int32_t needed = llama_tokenize(vocab, text.data(), static_cast<int32_t>(text.size()),
+                                    nullptr, 0, false, true);
+    if (needed < 0) needed = -needed;
+    if (needed != 1) {
+        throw std::runtime_error("target token '" + text +
+                                 "' must tokenize to exactly 1 token (got " +
+                                 std::to_string(needed) + ")");
+    }
+    llama_token token = 0;
+    const int32_t n = llama_tokenize(vocab, text.data(), static_cast<int32_t>(text.size()),
+                                     &token, 1, false, true);
+    if (n != 1) {
+        throw std::runtime_error("target token '" + text + "' failed single-token tokenization");
+    }
+    return token;
+}
+
 std::vector<llama_token> tokenize_prompt(const llama_vocab * vocab,
                                          const std::string & text) {
     int32_t needed = llama_tokenize(vocab, text.data(), static_cast<int32_t>(text.size()),
@@ -373,6 +398,12 @@ std::string join_names(const std::vector<LoadedCartridge *> & selected) {
 }
 
 } // namespace
+
+void configure_llama_logging(bool verbose) {
+    if (!verbose) {
+        llama_log_set(&quiet_llama_log, nullptr);
+    }
+}
 
 struct Runtime::Impl {
     RuntimeConfig config;
@@ -539,6 +570,20 @@ GenerateResult Runtime::generate(const GenerateOptions & options) {
         }
         if (options.temperature < 0.0f || std::isnan(options.temperature)) {
             throw std::runtime_error("temperature must be >= 0");
+        }
+        if (options.top_logprobs < 0 || options.top_logprobs > 20) {
+            throw std::runtime_error("top_logprobs must be in [0, 20]");
+        }
+        std::vector<int32_t> target_ids = options.target_token_ids;
+        for (const std::string & text : options.target_tokens) {
+            target_ids.push_back(static_cast<int32_t>(tokenize_single_token(impl_->vocab, text)));
+        }
+        for (int32_t token_id : target_ids) {
+            if (token_id < 0 || token_id >= impl_->n_vocab) {
+                throw std::runtime_error("target_token_id out of range: " +
+                                         std::to_string(token_id) +
+                                         " (n_vocab=" + std::to_string(impl_->n_vocab) + ")");
+            }
         }
 
         std::vector<LoadedCartridge *> selected;
@@ -841,6 +886,22 @@ GenerateResult Runtime::generate(const GenerateOptions & options) {
             source_ctx = impl_->decode_ctx;
         }
 
+        // Capture first-token logprobs from the context that actually owns the
+        // final prompt-token logits. For two_pass_off this is decode_ctx AFTER
+        // the LoRA-ON re-evaluation above (never the LoRA-OFF prefill pass).
+        if (options.top_logprobs > 0 || !target_ids.empty()) {
+            const float * logits = llama_get_logits_ith(source_ctx, -1);
+            if (!logits) {
+                throw std::runtime_error("failed to read first-token logits");
+            }
+            result.first_token_logprobs = compute_first_token_logprobs(
+                logits, impl_->n_vocab, options.top_logprobs, target_ids,
+                [&](int32_t token_id) {
+                    return token_to_piece_string(impl_->vocab, static_cast<llama_token>(token_id));
+                });
+            result.has_first_token_logprobs = true;
+        }
+
         int emitted = 0;
         int64_t next_pos = n_prompt;
         if (options.max_tokens > 0) {
@@ -879,6 +940,7 @@ GenerateResult Runtime::generate(const GenerateOptions & options) {
         result.prefill_ms = 0.0;
         result.decode_ms = 0.0;
         result.tok_per_s = 0.0;
+        result.has_first_token_logprobs = false;
         return result;
     }
 }

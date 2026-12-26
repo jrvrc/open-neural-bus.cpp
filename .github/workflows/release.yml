@@ -1,0 +1,62 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+            python: python3
+          - os: macos-latest
+            platform: macos-arm64
+            python: python3
+          - os: windows-latest
+            platform: windows-x64
+            python: python
+
+    steps:
+      - name: Checkout (with pinned llama.cpp submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure CPU-only Release
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DONB_BUILD_SERVER=ON -DONB_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build --config Release -j
+
+      - name: Run unit tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package clean release archive
+        env:
+          ONB_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'snapshot' }}
+        run: ${{ matrix.python }} scripts/package_release.py --build-dir build --platform ${{ matrix.platform }} --version "$ONB_VERSION" --out-dir dist
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-neural-bus.cpp-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (v* tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

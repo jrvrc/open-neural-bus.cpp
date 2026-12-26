@@ -13,7 +13,24 @@ namespace {
 void print_usage(std::ostream & os) {
     os << "Usage: onb-cli --model <base.gguf> [--cartridge <dir> ...] "
           "--mode idle|active --prompt <text> [--gbnf <file>] "
-          "[--max-tokens N] [--temp T] [--seed S] [--n-ctx N] [--threads N] [--json]\n";
+          "[--max-tokens N] [--temp T] [--seed S] [--n-ctx N] [--threads N] "
+          "[--top-logprobs K] [--target-token-ids a,b] [--target-tokens YES,NO] "
+          "[--verbose] [--json]\n";
+}
+
+std::vector<std::string> split_csv(const std::string & value) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (true) {
+        const size_t pos = value.find(',', start);
+        if (pos == std::string::npos) {
+            out.push_back(value.substr(start));
+            break;
+        }
+        out.push_back(value.substr(start, pos - start));
+        start = pos + 1;
+    }
+    return out;
 }
 
 bool need_value(int argc, char ** argv, int & i, const char * flag, std::string & out) {
@@ -38,6 +55,10 @@ int main(int argc, char ** argv) {
     uint32_t n_ctx = 2048;
     int threads = 0;
     int gpu_layers = 0;
+    int top_logprobs = 0;
+    std::vector<int32_t> target_token_ids;
+    std::vector<std::string> target_tokens;
+    bool verbose = false;
     bool json_output = false;
 
     try {
@@ -76,6 +97,21 @@ int main(int argc, char ** argv) {
             } else if (arg == "--gpu-layers") {
                 need_value(argc, argv, i, "--gpu-layers", value);
                 gpu_layers = std::stoi(value);
+            } else if (arg == "--top-logprobs") {
+                need_value(argc, argv, i, "--top-logprobs", value);
+                top_logprobs = std::stoi(value);
+            } else if (arg == "--target-token-ids") {
+                need_value(argc, argv, i, "--target-token-ids", value);
+                for (const std::string & item : split_csv(value)) {
+                    target_token_ids.push_back(static_cast<int32_t>(std::stoll(item)));
+                }
+            } else if (arg == "--target-tokens") {
+                need_value(argc, argv, i, "--target-tokens", value);
+                for (const std::string & item : split_csv(value)) {
+                    target_tokens.push_back(item);
+                }
+            } else if (arg == "--verbose") {
+                verbose = true;
             } else if (arg == "--json") {
                 json_output = true;
             } else {
@@ -98,6 +134,7 @@ int main(int argc, char ** argv) {
         config.n_threads = threads;
         config.n_gpu_layers = gpu_layers;
 
+        onb::configure_llama_logging(verbose);
         onb::Runtime runtime(config);
 
         onb::GenerateOptions options;
@@ -106,6 +143,9 @@ int main(int argc, char ** argv) {
         options.max_tokens = max_tokens;
         options.temperature = temperature;
         options.seed = seed;
+        options.top_logprobs = top_logprobs;
+        options.target_token_ids = target_token_ids;
+        options.target_tokens = target_tokens;
         if (!gbnf_path.empty()) {
             options.gbnf = onb::read_text_file(gbnf_path);
             if (options.gbnf.empty()) {

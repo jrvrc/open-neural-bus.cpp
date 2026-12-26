@@ -1,5 +1,6 @@
 #pragma once
 
+#include "onb/logprobs.hpp"
 #include "onb/manifest.hpp"
 #include "onb/probe.hpp"
 #include "onb/routing.hpp"
@@ -27,6 +28,9 @@ struct GenerateOptions {
     int max_tokens = 64;
     float temperature = 0.0f;  // <= 0 -> greedy
     uint32_t seed = 42;
+    int top_logprobs = 0;               // 0 disables; capped at 20
+    std::vector<int32_t> target_token_ids;
+    std::vector<std::string> target_tokens; // must each tokenize to exactly 1 token
 };
 
 struct GenerateResult {
@@ -46,6 +50,8 @@ struct GenerateResult {
     std::string prefill_mode;
     bool probe_ran = false;
     bool final_token_reevaluated = false;
+    bool has_first_token_logprobs = false;
+    FirstTokenLogprobs first_token_logprobs;
     std::string error;
 };
 
@@ -53,6 +59,10 @@ struct CartridgeInfo {
     std::string dir;
     Manifest manifest;
 };
+
+// Default: suppress llama.cpp info/debug/warn/graph spam (keep errors only).
+// verbose=true restores full upstream llama.cpp logging.
+void configure_llama_logging(bool verbose);
 
 class Runtime {
 public:

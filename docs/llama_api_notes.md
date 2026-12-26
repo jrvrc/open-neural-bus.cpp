@@ -250,3 +250,21 @@ l_out-0, l_out-1, ..., l_out-(n_layer-1)
   `llama_sampler_init_grammar`, `llama_sampler_init_greedy`,
   `llama_sampler_init_temp`, `llama_sampler_init_dist`, `llama_sampler_sample`
 - GGUF cvec metadata/tensors read through public `gguf_*` / `ggml_*` APIs.
+
+## 7. First-token logprobs and quiet logging (pinned v1.2.0)
+
+```c
+LLAMA_API int32_t llama_vocab_n_tokens(const struct llama_vocab * vocab);
+
+LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
+
+LLAMA_API void llama_log_set(ggml_log_callback log_callback, void * user_data);
+```
+
+- `llama_get_logits_ith(ctx, -1)` returns the full-vocab logits row for the last
+  output token (`NULL` for invalid ids). `llama_vocab_n_tokens(vocab)` gives the
+  vocab size for the stable log-softmax reduction.
+- `llama_log_set(callback, user_data)` sets a global log callback; passing a
+  callback that only forwards `GGML_LOG_LEVEL_ERROR` suppresses upstream
+  info/debug/warn/graph-tensor spam while keeping error lines. `--verbose`
+  leaves the upstream default logger untouched.

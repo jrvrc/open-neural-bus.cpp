@@ -14,7 +14,7 @@ namespace {
 
 void print_usage(std::ostream & os) {
     os << "Usage: onb-server --model <base.gguf> [--cartridge <dir> ...] "
-          "[--host 127.0.0.1] [--port 8080] [--n-ctx 2048] [--threads N]\n";
+          "[--host 127.0.0.1] [--port 8080] [--n-ctx 2048] [--threads N] [--verbose]\n";
 }
 
 std::string need_value(int argc, char ** argv, int & i, const char * flag) {
@@ -34,6 +34,7 @@ int main(int argc, char ** argv) {
     uint32_t n_ctx = 2048;
     int threads = 0;
     int gpu_layers = 0;
+    bool verbose = false;
 
     try {
         for (int i = 1; i < argc; ++i) {
@@ -55,6 +56,8 @@ int main(int argc, char ** argv) {
                 threads = std::stoi(need_value(argc, argv, i, "--threads"));
             } else if (arg == "--gpu-layers") {
                 gpu_layers = std::stoi(need_value(argc, argv, i, "--gpu-layers"));
+            } else if (arg == "--verbose") {
+                verbose = true;
             } else {
                 throw std::runtime_error("unknown argument: " + arg);
             }
@@ -73,6 +76,7 @@ int main(int argc, char ** argv) {
         config.n_threads = threads;
         config.n_gpu_layers = gpu_layers;
 
+        onb::configure_llama_logging(verbose);
         onb::Runtime runtime(config);
         std::mutex runtime_mutex;
 
@@ -95,6 +99,9 @@ int main(int argc, char ** argv) {
                 options.max_tokens = parsed.max_tokens;
                 options.temperature = parsed.temperature;
                 options.seed = parsed.seed;
+                options.top_logprobs = parsed.top_logprobs;
+                options.target_token_ids = parsed.target_token_ids;
+                options.target_tokens = parsed.target_tokens;
                 onb::apply_request_gbnf(parsed, options);
 
                 onb::GenerateResult result;

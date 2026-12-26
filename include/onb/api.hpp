@@ -16,6 +16,9 @@ struct GenerateRequest {
     int max_tokens = 64;
     float temperature = 0.0f;
     uint32_t seed = 42;
+    int top_logprobs = 0;
+    std::vector<int32_t> target_token_ids;
+    std::vector<std::string> target_tokens;
 };
 
 GenerateRequest parse_generate_request_json(const nlohmann::json & j);

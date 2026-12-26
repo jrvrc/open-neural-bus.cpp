@@ -3,6 +3,7 @@
 #include "onb/manifest.hpp"
 
 #include <stdexcept>
+#include <utility>
 
 namespace onb {
 
@@ -79,6 +80,45 @@ GenerateRequest parse_generate_request_json(const nlohmann::json & j) {
         req.seed = static_cast<uint32_t>(value);
     }
 
+    if (j.contains("top_logprobs") && !j.at("top_logprobs").is_null()) {
+        if (!j.at("top_logprobs").is_number_integer()) {
+            throw std::runtime_error("request field 'top_logprobs' must be an integer");
+        }
+        const int64_t value = j.at("top_logprobs").get<int64_t>();
+        if (value < 0 || value > 20) {
+            throw std::runtime_error("request field 'top_logprobs' must be in [0, 20]");
+        }
+        req.top_logprobs = static_cast<int>(value);
+    }
+
+    if (j.contains("target_token_ids") && !j.at("target_token_ids").is_null()) {
+        if (!j.at("target_token_ids").is_array()) {
+            throw std::runtime_error("request field 'target_token_ids' must be an array of integers");
+        }
+        for (const auto & item : j.at("target_token_ids")) {
+            if (!item.is_number_integer()) {
+                throw std::runtime_error("request field 'target_token_ids' must contain only integers");
+            }
+            const int64_t value = item.get<int64_t>();
+            if (value < 0 || value > 0x7fffffffLL) {
+                throw std::runtime_error("request field 'target_token_ids' entries must be >= 0");
+            }
+            req.target_token_ids.push_back(static_cast<int32_t>(value));
+        }
+    }
+
+    if (j.contains("target_tokens") && !j.at("target_tokens").is_null()) {
+        if (!j.at("target_tokens").is_array()) {
+            throw std::runtime_error("request field 'target_tokens' must be an array of strings");
+        }
+        for (const auto & item : j.at("target_tokens")) {
+            if (!item.is_string()) {
+                throw std::runtime_error("request field 'target_tokens' must contain only strings");
+            }
+            req.target_tokens.push_back(item.get<std::string>());
+        }
+    }
+
     return req;
 }
 
@@ -102,6 +142,20 @@ void apply_request_gbnf(const GenerateRequest & request, GenerateOptions & optio
     }
 }
 
+namespace {
+
+nlohmann::json token_logprob_to_json(const TokenLogprob & entry) {
+    nlohmann::json item;
+    item["token_id"] = entry.token_id;
+    item["token"] = entry.token;
+    item["logit"] = entry.logit;
+    item["logprob"] = entry.logprob;
+    item["probability"] = entry.probability;
+    return item;
+}
+
+} // namespace
+
 nlohmann::json result_to_json(const GenerateResult & result) {
     nlohmann::json j;
     j["mode"] = result.mode;
@@ -119,6 +173,20 @@ nlohmann::json result_to_json(const GenerateResult & result) {
     j["prefill_mode"] = result.prefill_mode;
     j["probe_ran"] = result.probe_ran;
     j["final_token_reevaluated"] = result.final_token_reevaluated;
+    if (result.has_first_token_logprobs) {
+        nlohmann::json lp;
+        lp["log_softmax_logsumexp"] = result.first_token_logprobs.log_softmax_logsumexp;
+        lp["argmax_token_id"] = result.first_token_logprobs.argmax_token_id;
+        lp["top_logprobs"] = nlohmann::json::array();
+        for (const auto & entry : result.first_token_logprobs.top_logprobs) {
+            lp["top_logprobs"].push_back(token_logprob_to_json(entry));
+        }
+        lp["target_logprobs"] = nlohmann::json::array();
+        for (const auto & entry : result.first_token_logprobs.target_logprobs) {
+            lp["target_logprobs"].push_back(token_logprob_to_json(entry));
+        }
+        j["first_token_logprobs"] = std::move(lp);
+    }
     if (!result.error.empty()) {
         j["error"] = result.error;
     }

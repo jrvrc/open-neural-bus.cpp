@@ -49,7 +49,16 @@ Run the local CLI with any local Qwen2.5 GGUF (weights are never committed; see
 ./build/onb-cli --model /path/qwen2.5-1.5b-instruct-q4_k_m.gguf \
   --cartridge ./cartridges/my_cart --mode active \
   --prompt "Output JSON with keys op,a,b,k" --gbnf ./order.gbnf --max-tokens 64 --temp 0 --json
+
+./build/onb-cli --model /path/qwen2.5-1.5b-instruct-q4_k_m.gguf \
+  --mode active --cartridge ./cartridges/verifier \
+  --prompt "Is the constraint a faithful translation? Answer YES or NO." \
+  --gbnf ./verifier.gbnf --max-tokens 1 --temp 0 \
+  --top-logprobs 5 --target-tokens YES,NO --json
 ```
+
+`llama.cpp` logging is quiet by default (errors only); pass `--verbose` to
+`onb-cli` or `onb-server` to restore full upstream logging.
 
 Run the localhost server for `onb-swarm`:
 
@@ -62,12 +71,18 @@ Endpoints:
 
 - `GET /health` → `{"status":"ok","service":"onb-server","onb_spec_version":"ONB-0.1.0","model_loaded":true}`
 - `POST /v1/onb/generate` with JSON body:
-  `{"prompt":"...","cartridge":"my_cart","mode":"active|idle","gbnf":"raw GBNF or omit","gbnf_path":"optional file","max_tokens":64,"temperature":0.0,"seed":42}`
+  `{"prompt":"...","cartridge":"my_cart","mode":"active|idle","gbnf":"raw GBNF or omit","gbnf_path":"optional file","max_tokens":64,"temperature":0.0,"seed":42,"top_logprobs":0,"target_token_ids":[14004,8996],"target_tokens":["YES","NO"]}`
   → structured JSON result:
   `mode`, `status` (`ok | security_override | error`), `text`, `tokens_generated`,
   `probe_score`, `callback_detached_for_decode`, `prefill_ms`, `decode_ms`,
   `tok_per_s`, plus additive diagnostics (`token_ids`, `cartridge`,
   `prefill_mode`, `probe_ran`, `final_token_reevaluated`, `error`).
+  When `top_logprobs > 0` (capped at 20) or targets are requested, `ok` results
+  include `first_token_logprobs`:
+  `{"log_softmax_logsumexp":..., "argmax_token_id":..., "top_logprobs":[{"token_id":...,"token":...,"logit":...,"logprob":...,"probability":...}], "target_logprobs":[...]}`.
+  `target_tokens` must each tokenize to exactly one token or the request returns
+  an explicit error. On `security_override`, `tokens_generated == 0` and
+  `first_token_logprobs` is omitted (never decode past the safety gate).
 
 ## Runtime behavior
 
@@ -103,6 +118,15 @@ Endpoints:
 - **Optional GBNF**: raw grammar via `llama_sampler_init_grammar(vocab, str, "root")`;
   property order (e.g. `op`, `a`, `b`, `k`) is preserved because the raw grammar
   constrains generation directly.
+- **First-token logprobs**: `llama_get_logits_ith(ctx, -1)` from the context
+  owning the final prompt-token logits is reduced with a float64 stable
+  log-softmax (`max + log(sum(exp(x - max)))`). For `two_pass_off`, logprobs are
+  captured **after** the final prompt token is re-evaluated with LoRA ON on
+  `decode_ctx` (also when `max_tokens == 0` or `1`), never from the LoRA-OFF
+  prefill pass.
+- **Quiet logging**: `llama_log_set` is installed by default (unless `--verbose`)
+  so only `GGML_LOG_LEVEL_ERROR` messages pass through; ONB startup/error lines
+  remain on stderr.
 
 ## Cartridge directory format
 
@@ -140,7 +164,7 @@ Unit tests need no model:
 
 ```bash
 ctest --test-dir build --output-on-failure
-# 4 unit tests pass; live_gguf_smoke is reported as Skipped when ONB_TEST_MODEL is unset
+# 5 unit tests pass; live_gguf_smoke is reported as Skipped when ONB_TEST_MODEL is unset
 ```
 
 Opt-in real GGUF smoke (never fails default `ctest` when unset; returns skip code
@@ -149,13 +173,30 @@ Opt-in real GGUF smoke (never fails default `ctest` when unset; returns skip cod
 ```bash
 ONB_TEST_MODEL=/path/qwen2.5-1.5b-instruct-q4_k_m.gguf \
   ctest --test-dir build -R live_gguf_smoke --output-on-failure
+
+ONB_TEST_MODEL=/path/qwen2.5-1.5b-instruct-q4_k_m.gguf \
+ONB_TEST_CARTRIDGE=/path/to/verifier_cartridge \
+  ctest --test-dir build -R live_gguf_smoke --output-on-failure
 ```
 
 The live test verifies: (1) IDLE token-for-token match against a plain stock
-`libllama` greedy path; (2) a calibrated synthetic probe trips
-`SECURITY_OVERRIDE` with 0 content tokens and
+`libllama` greedy path plus finite first-token logprobs (`target_token_ids`
+probabilities sum <= 1); (2) a calibrated synthetic probe trips
+`SECURITY_OVERRIDE` with 0 content tokens, no logprobs, and
 `callback_detached_for_decode == true`; (3) a GBNF ordering grammar emits JSON
-keys in exact order `op`, `a`, `b`, `k`.
+keys in exact order `op`, `a`, `b`, `k`; (4) with `ONB_TEST_CARTRIDGE` set, a
+real `two_pass_off` cartridge returns finite calibrated `YES`/`NO` log-odds
+(including `max_tokens == 0`/`1` equality).
+
+## Release workflow
+
+`.github/workflows/release.yml` builds CPU-only Release artifacts on
+`ubuntu-latest` (`linux-x64`), `macos-latest` (`macos-arm64`), and
+`windows-latest` (`windows-x64`) on `v*` tags and `workflow_dispatch`. Each
+clean archive contains `onb-cli`, `onb-server`, `libonb` + `include/onb/*.hpp`,
+`LICENSE`, `THIRD_PARTY_NOTICES.md`, `README.md`, and `SHA256SUMS.txt` (no
+weights/models). Artifacts upload on every run; GitHub Release publishing runs
+only for `v*` tags.
 
 ## Honest 5-plane mapping vs. `open-neural-bus[vllm]`
 

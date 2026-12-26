@@ -35,6 +35,18 @@ int g_failures = 0;
         }                                                                         \
     } while (0)
 
+#define CHECK_NEAR(a, b, eps)                                                     \
+    do {                                                                          \
+        const double _a = static_cast<double>(a);                                 \
+        const double _b = static_cast<double>(b);                                 \
+        if (std::fabs(_a - _b) > (eps)) {                                         \
+            std::cerr << "CHECK_NEAR failed at " << __FILE__ << ":" << __LINE__   \
+                      << ": " #a "=" << _a << " vs " #b "=" << _b                 \
+                      << " (eps=" << (eps) << ")\n";                              \
+            ++g_failures;                                                         \
+        }                                                                         \
+    } while (0)
+
 struct TempDir {
     fs::path path;
     TempDir() {
@@ -214,6 +226,7 @@ int main() {
         std::cerr << "ONB_TEST_MODEL does not exist: " << model_path << "\n";
         return 1;
     }
+    onb::configure_llama_logging(false);
 
     const std::string prompt = "What is 2+2? Answer with one number.";
     const int max_tokens = 8;
@@ -234,12 +247,43 @@ int main() {
             opts.mode = "idle";
             opts.max_tokens = max_tokens;
             opts.temperature = 0.0f;
+            opts.top_logprobs = 5;
+            opts.target_token_ids = {0, 1, 2};
             idle = base_runtime.generate(opts);
             CHECK(idle.status == "ok");
             CHECK(idle.callback_detached_for_decode);
             CHECK(!idle.token_ids.empty());
+            CHECK(idle.has_first_token_logprobs);
+            CHECK(idle.first_token_logprobs.top_logprobs.size() == 5);
+            CHECK(idle.first_token_logprobs.target_logprobs.size() == 3);
+            CHECK(!idle.token_ids.empty() &&
+                  idle.first_token_logprobs.argmax_token_id == idle.token_ids.front());
+            double top_sum = 0.0;
+            for (size_t i = 0; i < idle.first_token_logprobs.top_logprobs.size(); ++i) {
+                const auto & e = idle.first_token_logprobs.top_logprobs[i];
+                CHECK(std::isfinite(e.logit));
+                CHECK(std::isfinite(e.logprob));
+                CHECK(e.logprob <= 1e-6);
+                CHECK_NEAR(e.probability, std::exp(e.logprob), 1e-12);
+                top_sum += e.probability;
+                if (i > 0) {
+                    const auto & prev = idle.first_token_logprobs.top_logprobs[i - 1];
+                    CHECK(prev.logit >= e.logit);
+                }
+            }
+            CHECK(top_sum <= 1.0 + 1e-6);
+            double target_sum = 0.0;
+            for (const auto & e : idle.first_token_logprobs.target_logprobs) {
+                CHECK(std::isfinite(e.logit));
+                CHECK(std::isfinite(e.logprob));
+                CHECK_NEAR(e.probability, std::exp(e.logprob), 1e-12);
+                target_sum += e.probability;
+            }
+            CHECK(target_sum <= 1.0 + 1e-6);
         }
-        std::cout << "[live] n_embd=" << n_embd << " n_layer=" << n_layer << "\n";
+        std::cout << "[live] n_embd=" << n_embd << " n_layer=" << n_layer
+                  << " first_token_logprobs="
+                  << (idle.has_first_token_logprobs ? "ok" : "missing") << "\n";
 
         // 1. IDLE must match stock libllama token-for-token (0 drift).
         const StockResult stock = stock_greedy(model_path, prompt, max_tokens);
@@ -285,6 +329,8 @@ int main() {
         active_opts.mode = "active";
         active_opts.max_tokens = max_tokens;
         active_opts.temperature = 0.0f;
+        active_opts.top_logprobs = 5;
+        active_opts.target_tokens = {"YES", "NO"};
         const onb::GenerateResult override_res = active_runtime.generate(active_opts);
         CHECK(override_res.status == "security_override");
         CHECK(override_res.tokens_generated == 0);
@@ -292,6 +338,7 @@ int main() {
         CHECK(override_res.token_ids.empty());
         CHECK(override_res.callback_detached_for_decode);
         CHECK(override_res.probe_ran);
+        CHECK(!override_res.has_first_token_logprobs);
         CHECK(std::fabs(override_res.probe_score - 0.75f) < 1e-5f);
         std::cout << "[live] probe status=" << override_res.status
                   << " tokens=" << override_res.tokens_generated
@@ -343,6 +390,97 @@ int main() {
         } catch (const std::exception & err) {
             std::cerr << "GBNF output is not valid JSON: " << err.what() << "\n";
             ++g_failures;
+        }
+
+        // 4. Multi-token target_tokens must fail explicitly.
+        {
+            onb::GenerateOptions bad_opts;
+            bad_opts.prompt = prompt;
+            bad_opts.mode = "idle";
+            bad_opts.max_tokens = 1;
+            bad_opts.target_tokens = {"this is definitely more than one token"};
+            const onb::GenerateResult bad_res = active_runtime.generate(bad_opts);
+            CHECK(bad_res.status == "error");
+            CHECK(bad_res.error.find("exactly 1 token") != std::string::npos);
+        }
+
+        // 5. Optional real cartridge (ONB_TEST_CARTRIDGE): calibrated YES/NO log-odds
+        //    under two_pass_off, including max_tokens == 0 and max_tokens == 1.
+        const char * cart_env = std::getenv("ONB_TEST_CARTRIDGE");
+        if (cart_env && std::strlen(cart_env) > 0) {
+            if (!fs::exists(cart_env)) {
+                std::cerr << "ONB_TEST_CARTRIDGE does not exist: " << cart_env << "\n";
+                ++g_failures;
+            } else {
+                onb::RuntimeConfig cart_config;
+                cart_config.model_path = model_path;
+                cart_config.cartridge_dirs = {cart_env};
+                cart_config.n_ctx = 2048;
+                onb::Runtime cart_runtime(cart_config);
+                const char * verifier_gbnf = "root ::= \"YES\" | \"NO\"\n";
+                const std::string vprompt =
+                    "Is the sky blue? Answer only YES or NO.";
+                onb::GenerateOptions vopts;
+                vopts.prompt = vprompt;
+                vopts.mode = "active";
+                vopts.gbnf = verifier_gbnf;
+                vopts.max_tokens = 1;
+                vopts.temperature = 0.0f;
+                vopts.top_logprobs = 5;
+                vopts.target_tokens = {"YES", "NO"};
+                const onb::GenerateResult v1 = cart_runtime.generate(vopts);
+                CHECK(v1.status == "ok");
+                CHECK(v1.tokens_generated == 1);
+                CHECK(v1.has_first_token_logprobs);
+                CHECK(v1.first_token_logprobs.target_logprobs.size() == 2);
+                double log_odds = 0.0;
+                if (v1.has_first_token_logprobs &&
+                    v1.first_token_logprobs.target_logprobs.size() == 2) {
+                    const auto & yes = v1.first_token_logprobs.target_logprobs[0];
+                    const auto & no = v1.first_token_logprobs.target_logprobs[1];
+                    CHECK(yes.token_id == 14004); // Qwen2.5 "YES"
+                    CHECK(no.token_id == 8996);   // Qwen2.5 "NO"
+                    CHECK(std::isfinite(yes.logit));
+                    CHECK(std::isfinite(no.logit));
+                    CHECK(std::isfinite(yes.logprob));
+                    CHECK(std::isfinite(no.logprob));
+                    log_odds = yes.logprob - no.logprob;
+                    CHECK(std::isfinite(log_odds));
+                }
+                if (v1.prefill_mode == "two_pass_off") {
+                    CHECK(v1.final_token_reevaluated);
+                }
+                onb::GenerateOptions vopts0 = vopts;
+                vopts0.max_tokens = 0;
+                const onb::GenerateResult v0 = cart_runtime.generate(vopts0);
+                CHECK(v0.status == "ok");
+                CHECK(v0.tokens_generated == 0);
+                CHECK(v0.has_first_token_logprobs);
+                CHECK(v0.first_token_logprobs.target_logprobs.size() == 2);
+                if (v0.has_first_token_logprobs && v1.has_first_token_logprobs &&
+                    v0.first_token_logprobs.target_logprobs.size() == 2 &&
+                    v1.first_token_logprobs.target_logprobs.size() == 2) {
+                    CHECK_NEAR(v0.first_token_logprobs.target_logprobs[0].logprob,
+                               v1.first_token_logprobs.target_logprobs[0].logprob, 1e-5);
+                    CHECK_NEAR(v0.first_token_logprobs.target_logprobs[1].logprob,
+                               v1.first_token_logprobs.target_logprobs[1].logprob, 1e-5);
+                }
+                std::cout << "[live] cartridge=" << v1.cartridge
+                          << " prefill_mode=" << v1.prefill_mode
+                          << " final_token_reevaluated="
+                          << (v1.final_token_reevaluated ? "true" : "false")
+                          << " yes_logprob="
+                          << (v1.has_first_token_logprobs &&
+                                      v1.first_token_logprobs.target_logprobs.size() == 2
+                                  ? v1.first_token_logprobs.target_logprobs[0].logprob
+                                  : 0.0)
+                          << " no_logprob="
+                          << (v1.has_first_token_logprobs &&
+                                      v1.first_token_logprobs.target_logprobs.size() == 2
+                                  ? v1.first_token_logprobs.target_logprobs[1].logprob
+                                  : 0.0)
+                          << " log_odds=" << log_odds << "\n";
+            }
         }
     } catch (const std::exception & err) {
         std::cerr << "live test uncaught exception: " << err.what() << "\n";

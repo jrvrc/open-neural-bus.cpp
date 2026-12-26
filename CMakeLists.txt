@@ -80,12 +80,14 @@ endif()
 # ---------------------------------------------------------------------------
 add_library(onb_runtime STATIC
     src/api.cpp
+    src/logprobs.cpp
     src/manifest.cpp
     src/probe.cpp
     src/routing.cpp
     src/runtime.cpp
     src/sha256.cpp
 )
+set_target_properties(onb_runtime PROPERTIES OUTPUT_NAME onb)
 target_include_directories(onb_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_features(onb_runtime PUBLIC cxx_std_17)
 target_link_libraries(onb_runtime PUBLIC llama nlohmann_json::nlohmann_json)
@@ -115,7 +117,7 @@ if(ONB_BUILD_TESTS)
         target_compile_options(onb_unit_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 
-    foreach(case_name manifest_sha256 probe_math routing_gbnf server_api)
+    foreach(case_name manifest_sha256 probe_math routing_gbnf server_api logprobs)
         add_test(NAME unit_${case_name}
                  COMMAND onb_unit_tests --case ${case_name})
     endforeach()
