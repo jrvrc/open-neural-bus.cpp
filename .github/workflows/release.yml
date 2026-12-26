@@ -43,9 +43,7 @@ jobs:
         run: ctest --test-dir build -C Release --output-on-failure
 
       - name: Package clean release archive
-        env:
-          ONB_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'snapshot' }}
-        run: ${{ matrix.python }} scripts/package_release.py --build-dir build --platform ${{ matrix.platform }} --version "$ONB_VERSION" --out-dir dist
+        run: ${{ matrix.python }} scripts/package_release.py --build-dir build --platform ${{ matrix.platform }} --version "${{ github.ref_type == 'tag' && github.ref_name || 'snapshot' }}" --out-dir dist
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
