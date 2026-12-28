@@ -191,8 +191,8 @@ real `two_pass_off` cartridge returns finite calibrated `YES`/`NO` log-odds
 ## Release workflow
 
 `.github/workflows/release.yml` builds CPU-only Release artifacts on
-`ubuntu-latest` (`linux-x64`), `macos-latest` (`macos-arm64`), and
-`windows-latest` (`windows-x64`) on `v*` tags and `workflow_dispatch`. Each
+`ubuntu-latest` (`linux-x64`) and `windows-latest` (`windows-x64`) on
+`v*` tags and `workflow_dispatch`. Each
 clean archive contains `onb-cli`, `onb-server`, `libonb` + `include/onb/*.hpp`,
 `LICENSE`, `THIRD_PARTY_NOTICES.md`, `README.md`, and `SHA256SUMS.txt` (no
 weights/models). Artifacts upload on every run; GitHub Release publishing runs
